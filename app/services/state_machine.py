@@ -1,0 +1,31 @@
+from app.models.enums import JobStatus
+
+S = JobStatus
+
+ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
+    S.QUEUED: frozenset({S.RUNNING, S.CANCELLED}),
+    S.RUNNING: frozenset({S.SUCCEEDED, S.FAILED}),
+    S.SUCCEEDED: frozenset(),
+    S.FAILED: frozenset(),
+    S.CANCELLED: frozenset(),
+}
+
+
+class InvalidTransitionError(Exception):
+    def __init__(self, from_status: JobStatus, to_status: JobStatus) -> None:
+        self.from_status = from_status
+        self.to_status = to_status
+        super().__init__(f"Invalid job status transition: {from_status} -> {to_status}")
+
+
+def can_transition(from_status: JobStatus, to_status: JobStatus) -> bool:
+    return to_status in ALLOWED_TRANSITIONS[from_status]
+
+
+def assert_transition(from_status: JobStatus, to_status: JobStatus) -> None:
+    if not can_transition(from_status, to_status):
+        raise InvalidTransitionError(from_status, to_status)
+
+
+def is_terminal(status: JobStatus) -> bool:
+    return not ALLOWED_TRANSITIONS[status]
