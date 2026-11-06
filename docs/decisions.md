@@ -10,3 +10,11 @@ Simpler to reason about and debug; workers are plain sync processes.
 
 ## ADR-003: Service layer owns transactions
 Repositories never commit. Services decide transaction boundaries.
+
+## ADR-004: Priority 1-10, lower number = more urgent
+Keeps the worker "due jobs" index a plain ascending index.
+
+## ADR-005: VARCHAR + CHECK instead of a native Postgres enum for status
+Status set changes in Milestone 3; CHECK constraints are easy to alter, enum values are not.
+
+## ADR-006: tenant_id has no FK until the tenants table exists (Milestone 4)
