@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://taskforge:taskforge@localhost:5432/taskforge"
     db_pool_size: int = 10
     db_max_overflow: int = 5
+    max_payload_bytes: int = 65_536
 
 
 @lru_cache
