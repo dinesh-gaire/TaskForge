@@ -18,3 +18,11 @@ Keeps the worker "due jobs" index a plain ascending index.
 Status set changes in Milestone 3; CHECK constraints are easy to alter, enum values are not.
 
 ## ADR-006: tenant_id has no FK until the tenants table exists (Milestone 4)
+
+## ADR-007: Idempotent create via INSERT ... ON CONFLICT DO NOTHING, then SELECT
+The unique constraint is the guarantee. Relies on READ COMMITTED (the default).
+
+## ADR-008: Keyset pagination on (created_at, id), opaque base64 cursor
+Stable under inserts and fast on large tables; offset pagination is not.
+
+## ADR-009: Repository returns None from compare-and-set; service decides 404 vs 409
