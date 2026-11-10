@@ -29,3 +29,8 @@ def assert_transition(from_status: JobStatus, to_status: JobStatus) -> None:
 
 def is_terminal(status: JobStatus) -> bool:
     return not ALLOWED_TRANSITIONS[status]
+
+def sources_for(target: JobStatus) -> frozenset[JobStatus]:
+    """Every status from which `target` can be reached. The single source of truth
+    for questions like 'which jobs can be cancelled?'"""
+    return frozenset(src for src, dsts in ALLOWED_TRANSITIONS.items() if target in dsts)

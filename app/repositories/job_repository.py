@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -122,21 +123,26 @@ class JobRepository:
         tenant_id: uuid.UUID,
         job_id: uuid.UUID,
         *,
-        expected: JobStatus,
+        expected: JobStatus | Collection[JobStatus],
         new: JobStatus,
         **fields: Any,
     ) -> Job | None:
-        """Atomic compare-and-set: change status only if it is currently `expected`.
+        """Atomic compare-and-set: change status only if it is currently one of `expected`.
 
         Returns the updated job, or None if the job doesn't exist for this tenant OR
-        was not in the expected state (the caller decides which: 404 vs 409).
+        was not in an expected state (the caller decides which: 404 vs 409).
         """
+        expected_values = (
+            [expected.value]
+            if isinstance(expected, JobStatus)
+            else [status.value for status in expected]
+        )
         stmt = (
             update(Job)
             .where(
                 Job.id == job_id,
                 Job.tenant_id == tenant_id,
-                Job.status == expected.value,
+                Job.status.in_(expected_values),
             )
             .values(status=new.value, updated_at=func.now(), **fields)
             .returning(Job)

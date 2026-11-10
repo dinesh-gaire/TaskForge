@@ -175,3 +175,14 @@ def test_update_status_if_is_tenant_scoped(db_session):
     assert result is None
     db_session.refresh(job)
     assert job.status == JobStatus.QUEUED
+
+def test_update_status_if_accepts_several_expected_states(db_session):
+    job = add_job(db_session, status="RUNNING")
+    updated = JobRepository(db_session).update_status_if(
+        TENANT_A,
+        job.id,
+        expected={JobStatus.QUEUED, JobStatus.RUNNING},
+        new=JobStatus.FAILED,
+    )
+    assert updated is not None
+    assert updated.status == JobStatus.FAILED

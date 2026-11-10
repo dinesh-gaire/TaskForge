@@ -9,6 +9,7 @@ from app.services.state_machine import (
     assert_transition,
     can_transition,
     is_terminal,
+    sources_for,
 )
 
 S = JobStatus
@@ -49,3 +50,9 @@ def test_assert_transition_raises_with_context():
 
 def test_assert_transition_allows_valid():
     assert_transition(S.QUEUED, S.RUNNING)
+
+def test_sources_for():
+    assert sources_for(S.CANCELLED) == frozenset({S.QUEUED})
+    assert sources_for(S.RUNNING) == frozenset({S.QUEUED})
+    assert sources_for(S.SUCCEEDED) == frozenset({S.RUNNING})
+    assert sources_for(S.QUEUED) == frozenset()
