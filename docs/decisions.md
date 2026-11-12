@@ -26,3 +26,15 @@ The unique constraint is the guarantee. Relies on READ COMMITTED (the default).
 Stable under inserts and fast on large tables; offset pagination is not.
 
 ## ADR-009: Repository returns None from compare-and-set; service decides 404 vs 409
+
+## ADR-010: Request hash defines "same request" for idempotency
+SHA-256 of canonical JSON (task_name, payload, priority, max_attempts, timeout_seconds,
+scheduled_at in UTC). Same key + same hash = retry (return original). Same key + different
+hash = client error (409).
+
+## ADR-011: Cancel is idempotent
+Cancelling an already-cancelled job returns it. RUNNING/finished jobs return 409.
+Cancelling running jobs is cooperative and arrives in Milestone 3.
+
+## ADR-012: The state machine is the single source of truth for allowed moves
+The service asks `sources_for(target)` instead of hard-coding which states can be cancelled.
