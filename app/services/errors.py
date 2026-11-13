@@ -38,3 +38,6 @@ class IdempotencyConflictError(DomainError):
 
     def __init__(self) -> None:
         super().__init__("This idempotency key was already used with a different request")
+
+class AuthenticationError(DomainError):
+    code = "authentication_required"
