@@ -38,3 +38,10 @@ Cancelling running jobs is cooperative and arrives in Milestone 3.
 
 ## ADR-012: The state machine is the single source of truth for allowed moves
 The service asks `sources_for(target)` instead of hard-coding which states can be cancelled.
+
+## ADR-013: POST /jobs returns 201 (+Location) for new jobs, 200 for an idempotent replay
+
+## ADR-014: One error shape {"error": {code, message, details?}}; validation errors never echo input
+
+## ADR-015: X-Tenant-Id header is a TEMPORARY, unauthenticated stand-in
+Replaced by hashed API keys in Milestone 4. Must not be deployed as-is.
