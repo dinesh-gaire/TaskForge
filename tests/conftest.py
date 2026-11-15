@@ -1,5 +1,9 @@
 import os
 from pathlib import Path
+from fastapi.testclient import TestClient
+
+from app.db import get_db
+from app.main import app
 
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
@@ -59,3 +63,15 @@ def db_session(migrated_database):
         session.close()
         outer.rollback()
         connection.close()
+
+@pytest.fixture
+def client(db_session):
+    """API client whose requests run inside the rolled-back test transaction."""
+
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()

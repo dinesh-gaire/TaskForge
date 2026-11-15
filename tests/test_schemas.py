@@ -59,3 +59,7 @@ def test_scheduled_at_rules():
         JobCreate(task_name="send_email", scheduled_at=now + timedelta(days=400))
     JobCreate(task_name="send_email", scheduled_at=now - timedelta(minutes=1))  # clock skew ok
     JobCreate(task_name="send_email", scheduled_at=now + timedelta(hours=1))
+
+def test_rejects_nul_characters_in_payload():
+    with pytest.raises(ValidationError):
+        JobCreate(task_name="send_email", payload={"x": "bad\u0000value"})

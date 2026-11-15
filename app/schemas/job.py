@@ -28,10 +28,12 @@ class JobCreate(BaseModel):
 
     @field_validator("payload")
     @classmethod
-    def payload_not_too_large(cls, value: dict[str, Any]) -> dict[str, Any]:
-        size = len(json.dumps(value, separators=(",", ":"), allow_nan=False).encode())
+    def payload_is_storable(cls, value: dict[str, Any]) -> dict[str, Any]:
+        raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
+        if "\\u0000" in raw:
+            raise ValueError("payload must not contain NUL characters")
         limit = get_settings().max_payload_bytes
-        if size > limit:
+        if len(raw.encode()) > limit:
             raise ValueError(f"payload exceeds {limit} bytes")
         return value
 
