@@ -1,3 +1,4 @@
+import logging
 import uuid
 from dataclasses import dataclass
 
@@ -16,6 +17,8 @@ from app.services.errors import (
 )
 from app.services.hashing import compute_request_hash
 from app.services.state_machine import sources_for
+
+logger = logging.getLogger("taskforge.jobs")
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
@@ -55,11 +58,14 @@ class JobService:
                 request_hash=request_hash,
             )
         )
+        context = {"job_id": str(job.id), "tenant_id": str(tenant_id), "task_name": job.task_name}
         if not created and job.request_hash != request_hash:
             self.session.rollback()
+            logger.warning("idempotency_conflict", extra=context)
             raise IdempotencyConflictError()
 
         self.session.commit()
+        logger.info("job_created" if created else "job_create_replayed", extra=context)
         return job, created
 
     def get_job(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> Job:
@@ -100,6 +106,9 @@ class JobService:
         )
         if cancelled is not None:
             self.session.commit()
+            logger.info(
+                "job_cancelled", extra={"job_id": str(job_id), "tenant_id": str(tenant_id)}
+            )
             return cancelled
 
         # The update matched nothing: find out why, to answer 404 vs 200 vs 409.
