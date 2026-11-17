@@ -11,6 +11,7 @@ class ErrorBody(BaseModel):
     code: str
     message: str
     details: list[ErrorDetail] | None = None
+    request_id: str | None = None
 
 
 class ErrorResponse(BaseModel):
