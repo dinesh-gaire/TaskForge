@@ -15,6 +15,7 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -75,3 +76,18 @@ def client(db_session):
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+
+@pytest.fixture
+def clean_jobs(migrated_database):
+    """For tests that need REAL commits across several connections.
+
+    Safe because conftest refuses to run against a database not ending in _test.
+    """
+
+    def truncate() -> None:
+        with engine.begin() as connection:
+            connection.execute(text("TRUNCATE TABLE jobs"))
+
+    truncate()
+    yield
+    truncate()
