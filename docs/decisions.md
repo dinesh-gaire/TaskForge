@@ -45,3 +45,12 @@ The service asks `sources_for(target)` instead of hard-coding which states can b
 
 ## ADR-015: X-Tenant-Id header is a TEMPORARY, unauthenticated stand-in
 Replaced by hashed API keys in Milestone 4. Must not be deployed as-is.
+
+## ADR-016: Structured JSON logs with stdlib logging; request id on every line
+Valid inbound X-Request-ID is honored, otherwise generated. Returned in header and error bodies.
+
+## ADR-017: Never log payloads, credentials, or query strings
+Log identifiers (job_id, tenant_id, task_name) and request metadata only.
+
+## ADR-018: Concurrency tests use real threads, real commits and TRUNCATE
+They cannot use the rollback fixture, which would hide the races under test.

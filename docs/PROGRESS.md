@@ -3,4 +3,6 @@
 - [✅] M1 Step 1: schema + state machine design
 - [✅] M1 Step 2: Pydantic schemas, the repository layer and the test database fixtures
 - [✅] M1 Step 3: the service layer
+- [✅] M1 Step 4: the API
+- [✅] M1 Step 5: structured JSON logs with request IDs, concurrency tests
 ...
