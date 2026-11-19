@@ -1,3 +1,11 @@
+x-app: &app
+  build: .
+  image: taskforge:dev
+  environment:
+    DATABASE_URL: postgresql+psycopg://taskforge:taskforge@db:5432/taskforge
+    LOG_LEVEL: INFO
+    ENVIRONMENT: development
+
 services:
   db:
     image: postgres:16
@@ -15,6 +23,26 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  migrate:
+    <<: *app
+    profiles: ["app"]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    profiles: ["app"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:
