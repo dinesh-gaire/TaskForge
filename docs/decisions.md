@@ -54,3 +54,11 @@ Log identifiers (job_id, tenant_id, task_name) and request metadata only.
 
 ## ADR-018: Concurrency tests use real threads, real commits and TRUNCATE
 They cannot use the rollback fixture, which would hide the races under test.
+
+## ADR-019: Migrations run as a one-shot compose service, not at API startup
+Avoids races between replicas; a failed migration blocks the API visibly.
+
+## ADR-020: Compose profile "app" keeps `docker compose up -d` = database only
+Preserves the local-uvicorn development workflow.
+
+## ADR-021: Non-root slim image with a cached dependency layer and a healthcheck
