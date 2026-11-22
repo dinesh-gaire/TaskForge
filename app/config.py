@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     db_pool_size: int = 10
     db_max_overflow: int = 5
     max_payload_bytes: int = 65_536
+    worker_concurrency: int = 4
+    worker_poll_interval_seconds: float = 1.0
+    worker_shutdown_grace_seconds: float = 30.0
+    max_result_bytes: int = 262_144
 
 
 @lru_cache
