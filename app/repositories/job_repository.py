@@ -4,13 +4,37 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, tuple_, update
+from sqlalchemy import func, null, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models import Job, JobStatus
 
 IDEMPOTENCY_CONSTRAINT = "uq_jobs_tenant_idempotency_key"
+CLAIM_SQL = text(
+    """
+    WITH next_job AS MATERIALIZED (
+        SELECT id
+        FROM jobs
+        WHERE status = 'QUEUED'
+          AND scheduled_at <= now()
+          AND attempts < max_attempts
+        ORDER BY priority, scheduled_at
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE jobs
+    SET status = 'RUNNING',
+        attempts = jobs.attempts + 1,
+        locked_by = :worker_id,
+        started_at = now(),
+        heartbeat_at = now(),
+        updated_at = now()
+    FROM next_job
+    WHERE jobs.id = next_job.id
+    RETURNING jobs.*
+    """
+)
 
 
 @dataclass(frozen=True)
@@ -145,6 +169,52 @@ class JobRepository:
                 Job.status.in_(expected_values),
             )
             .values(status=new.value, updated_at=func.now(), **fields)
+            .returning(Job)
+        )
+        return self.session.execute(
+            stmt,
+            execution_options={"populate_existing": True, "synchronize_session": False},
+        ).scalar_one_or_none()
+
+    def claim_next(self, worker_id: str) -> Job | None:
+        """Atomically claim the most urgent due job, or return None.
+
+        SKIP LOCKED makes concurrent workers pass over rows another worker has locked
+        instead of waiting, so no job is claimed twice and nobody blocks.
+        """
+        stmt = select(Job).from_statement(CLAIM_SQL.bindparams(worker_id=worker_id))
+        return self.session.execute(
+            stmt, execution_options={"populate_existing": True}
+        ).scalar_one_or_none()
+
+    def finish_attempt(
+        self,
+        job_id: uuid.UUID,
+        *,
+        worker_id: str,
+        attempt: int,
+        new_status: JobStatus,
+        result: dict[str, Any] | None = None,
+        error_message: str | None = None,
+    ) -> Job | None:
+        """Fenced compare-and-set: only the slot that holds the job, on the attempt it
+        claimed, may finish it. Returns None if the job moved on (lost lock)."""
+        stmt = (
+            update(Job)
+            .where(
+                Job.id == job_id,
+                Job.status == JobStatus.RUNNING.value,
+                Job.locked_by == worker_id,
+                Job.attempts == attempt,
+            )
+            .values(
+                status=new_status.value,
+                # null() stores SQL NULL; a bare None would be stored as JSON 'null'.
+                result=result if result is not None else null(),
+                error_message=error_message,
+                completed_at=func.now(),
+                updated_at=func.now(),
+            )
             .returning(Job)
         )
         return self.session.execute(
