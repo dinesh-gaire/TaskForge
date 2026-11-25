@@ -62,3 +62,22 @@ Avoids races between replicas; a failed migration blocks the API visibly.
 Preserves the local-uvicorn development workflow.
 
 ## ADR-021: Non-root slim image with a cached dependency layer and a healthcheck
+
+## ADR-022: Claim with one atomic CTE: SELECT ... FOR UPDATE SKIP LOCKED, then UPDATE
+Raw SQL on purpose: this statement is the heart of the system and should be readable.
+The CTE is MATERIALIZED so the locking select runs exactly once.
+
+## ADR-023: Finishing a job is fenced by (status=RUNNING, locked_by, attempts)
+A slot that lost its claim can never overwrite the new owner's outcome.
+
+## ADR-024: Threads per worker process, processes via --scale
+Tasks are mostly I/O-bound. CPU-heavy tasks and hard timeouts move to subprocesses in M3.
+
+## ADR-025: Unknown task names fail at execution, not at submission
+The API stays decoupled from whatever tasks a worker deployment registers.
+
+## ADR-026: job_attempts history table deferred to Milestone 3
+Attempts are counted on the job row until retries make per-attempt history necessary.
+
+## ADR-027: Idle workers poll with a jittered interval
+Simple and robust. LISTEN/NOTIFY could cut idle latency later; not needed yet.
