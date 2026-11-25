@@ -5,6 +5,8 @@ x-app: &app
     DATABASE_URL: postgresql+psycopg://taskforge:taskforge@db:5432/taskforge
     LOG_LEVEL: INFO
     ENVIRONMENT: development
+    WORKER_CONCURRENCY: "4"
+    WORKER_POLL_INTERVAL_SECONDS: "1.0"
 
 services:
   db:
@@ -38,6 +40,19 @@ services:
     profiles: ["app"]
     ports:
       - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    profiles: ["app"]
+    command: ["python", "-m", "app.worker"]
+    stop_grace_period: 40s   # longer than the worker's own 30s shutdown grace
+    healthcheck:
+      disable: true          # the image's HTTP healthcheck is for the API; heartbeats come in M3
     depends_on:
       db:
         condition: service_healthy
