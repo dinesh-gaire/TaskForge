@@ -85,11 +85,17 @@ class Job(Base):
         UniqueConstraint("tenant_id", "idempotency_key", name="uq_jobs_tenant_idempotency_key"),
         # Listing: WHERE tenant_id = ? ORDER BY created_at DESC, id DESC (backward scan).
         Index("ix_jobs_tenant_created", "tenant_id", "created_at", "id"),
-        # Worker claim query: only QUEUED rows are indexed, ordered by urgency then age.
+        # Worker claim query: only claimable rows are indexed, ordered by urgency then age.
         Index(
             "ix_jobs_due",
             "priority",
             "scheduled_at",
-            postgresql_where=text("status = 'QUEUED'"),
+            postgresql_where=text("status IN ('QUEUED', 'RETRY_SCHEDULED')"),
+        ),
+        # Recovery query: RUNNING jobs ordered by how stale their heartbeat is.
+        Index(
+            "ix_jobs_running_heartbeat",
+            "heartbeat_at",
+            postgresql_where=text("status = 'RUNNING'"),
         ),
     )

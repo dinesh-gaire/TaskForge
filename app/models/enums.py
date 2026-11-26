@@ -3,7 +3,17 @@ from enum import StrEnum
 
 class JobStatus(StrEnum):
     QUEUED = "QUEUED"
+    RETRY_SCHEDULED = "RETRY_SCHEDULED"
     RUNNING = "RUNNING"
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
+    DEAD_LETTER = "DEAD_LETTER"
     CANCELLED = "CANCELLED"
+
+
+class AttemptOutcome(StrEnum):
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    TIMED_OUT = "TIMED_OUT"
+    CANCELLED = "CANCELLED"
+    WORKER_LOST = "WORKER_LOST"
