@@ -8,6 +8,7 @@ from app.services.state_machine import (
     InvalidTransitionError,
     assert_transition,
     can_transition,
+    immediately_cancellable,
     is_terminal,
     sources_for,
 )
@@ -17,8 +18,14 @@ S = JobStatus
 VALID = {
     (S.QUEUED, S.RUNNING),
     (S.QUEUED, S.CANCELLED),
+    (S.RETRY_SCHEDULED, S.RUNNING),
+    (S.RETRY_SCHEDULED, S.CANCELLED),
     (S.RUNNING, S.SUCCEEDED),
     (S.RUNNING, S.FAILED),
+    (S.RUNNING, S.RETRY_SCHEDULED),
+    (S.RUNNING, S.DEAD_LETTER),
+    (S.RUNNING, S.CANCELLED),
+    (S.DEAD_LETTER, S.QUEUED),
 }
 
 
@@ -36,7 +43,7 @@ def test_terminal_states_have_no_exits(status):
     assert is_terminal(status)
 
 
-@pytest.mark.parametrize("status", [S.QUEUED, S.RUNNING])
+@pytest.mark.parametrize("status", [S.QUEUED, S.RETRY_SCHEDULED, S.RUNNING, S.DEAD_LETTER])
 def test_non_terminal_states(status):
     assert not is_terminal(status)
 
@@ -50,9 +57,15 @@ def test_assert_transition_raises_with_context():
 
 def test_assert_transition_allows_valid():
     assert_transition(S.QUEUED, S.RUNNING)
+    assert_transition(S.DEAD_LETTER, S.QUEUED)
+
 
 def test_sources_for():
-    assert sources_for(S.CANCELLED) == frozenset({S.QUEUED})
-    assert sources_for(S.RUNNING) == frozenset({S.QUEUED})
-    assert sources_for(S.SUCCEEDED) == frozenset({S.RUNNING})
-    assert sources_for(S.QUEUED) == frozenset()
+    assert sources_for(S.CANCELLED) == {S.QUEUED, S.RETRY_SCHEDULED, S.RUNNING}
+    assert sources_for(S.RUNNING) == {S.QUEUED, S.RETRY_SCHEDULED}
+    assert sources_for(S.DEAD_LETTER) == {S.RUNNING}
+    assert sources_for(S.QUEUED) == {S.DEAD_LETTER}
+
+
+def test_running_jobs_are_never_cancelled_immediately():
+    assert immediately_cancellable() == {S.QUEUED, S.RETRY_SCHEDULED}
