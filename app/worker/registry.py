@@ -1,7 +1,20 @@
+import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+
+
+class PermanentFailure(Exception):
+    """Raise from a task to fail the job WITHOUT retrying (the input will never work)."""
+
+
+class InvalidPayloadError(PermanentFailure, ValueError):
+    """The payload is invalid. Retrying cannot help."""
+
+
+class TaskCancelled(Exception):
+    """Raise from a task that noticed a cancellation request and stopped."""
 
 
 @dataclass(frozen=True)
@@ -12,8 +25,17 @@ class TaskContext:
     tenant_id: uuid.UUID
     attempt: int
     max_attempts: int
-    timeout_seconds: int  # not enforced until Milestone 3; tasks may cooperate
+    timeout_seconds: int  # enforced in Milestone 3B; tasks may already cooperate with it
     worker_id: str
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    def is_cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        """Call this periodically in long tasks so cancellation can take effect."""
+        if self.cancel_event.is_set():
+            raise TaskCancelled("cancelled")
 
 
 TaskFunc = Callable[[TaskContext, dict[str, Any]], dict[str, Any] | None]
