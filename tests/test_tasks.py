@@ -3,7 +3,7 @@ import uuid
 import pytest
 
 from app.worker import tasks
-from app.worker.registry import TaskContext, registry
+from app.worker.registry import PermanentFailure, TaskCancelled, TaskContext, registry
 
 
 @pytest.fixture(autouse=True)
@@ -69,12 +69,24 @@ def test_always_fail_fails():
         run("always_fail", {})
 
 
-def test_sleep_is_capped():
-    assert run("sleep", {"seconds": 1}) == {"slept": 1}
+def test_sleep_runs_and_is_capped():
+    assert run("sleep", {"seconds": 0.01}) == {"slept": 0.01}
     with pytest.raises(ValueError):
         run("sleep", {"seconds": 61})
     with pytest.raises(ValueError):
         run("sleep", {"seconds": -1})
+
+
+def test_sleep_stops_when_cancelled():
+    ctx = make_ctx()
+    ctx.cancel_event.set()
+    with pytest.raises(TaskCancelled):
+        registry.get("sleep")(ctx, {"seconds": 30})
+
+
+def test_bad_payloads_are_permanent_failures():
+    with pytest.raises(PermanentFailure):
+        run("send_email", {})
 
 
 def test_process_dataset_is_deterministic_and_validated():

@@ -2,7 +2,7 @@ import time
 import uuid
 from typing import Any
 
-from app.worker.registry import TaskContext, registry
+from app.worker.registry import InvalidPayloadError, TaskContext, registry
 
 
 def _int_field(
@@ -10,7 +10,7 @@ def _int_field(
 ) -> int:
     value = payload.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
-        raise ValueError(f"payload.{key} must be an integer between {minimum} and {maximum}")
+        raise InvalidPayloadError(f"payload.{key} must be an integer between {minimum} and {maximum}")
     return value
 
 
@@ -23,7 +23,7 @@ def echo(ctx: TaskContext, payload: dict[str, Any]) -> dict[str, Any]:
 def send_email(ctx: TaskContext, payload: dict[str, Any]) -> dict[str, Any]:
     to = payload.get("to")
     if not isinstance(to, str) or "@" not in to:
-        raise ValueError("payload.to must be an email address")
+        raise InvalidPayloadError("payload.to must be an email address")
     time.sleep(0.2)  # simulated provider latency
     # A real provider dedupes on an idempotency key. Ours is derived from the job id, so
     # a duplicate execution yields the SAME message id instead of a second email.
@@ -54,9 +54,9 @@ def send_notification(ctx: TaskContext, payload: dict[str, Any]) -> dict[str, An
     user_id = payload.get("user_id")
     message = payload.get("message")
     if not isinstance(user_id, str) or not user_id:
-        raise ValueError("payload.user_id is required")
+        raise InvalidPayloadError("payload.user_id is required")
     if not isinstance(message, str) or not message:
-        raise ValueError("payload.message is required")
+        raise InvalidPayloadError("payload.message is required")
     time.sleep(0.1)
     return {"delivered": True, "user_id": user_id}
 
@@ -70,10 +70,12 @@ def process_dataset(ctx: TaskContext, payload: dict[str, Any]) -> dict[str, Any]
 
 @registry.register("sleep")
 def sleep(ctx: TaskContext, payload: dict[str, Any]) -> dict[str, Any]:
+    """Cooperative: wakes immediately and stops if the job is cancelled."""
     seconds = payload.get("seconds", 1)
     if isinstance(seconds, bool) or not isinstance(seconds, int | float) or not 0 <= seconds <= 60:
-        raise ValueError("payload.seconds must be a number between 0 and 60")
-    time.sleep(seconds)
+        raise InvalidPayloadError("payload.seconds must be a number between 0 and 60")
+    if ctx.cancel_event.wait(timeout=seconds):
+        ctx.raise_if_cancelled()
     return {"slept": seconds}
 
 
