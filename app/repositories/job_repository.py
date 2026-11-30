@@ -1,22 +1,23 @@
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, null, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models import Job, JobStatus
+from app.models import AttemptOutcome, Job, JobAttempt, JobStatus
 
 IDEMPOTENCY_CONSTRAINT = "uq_jobs_tenant_idempotency_key"
+
 CLAIM_SQL = text(
     """
     WITH next_job AS MATERIALIZED (
         SELECT id
         FROM jobs
-        WHERE status = 'QUEUED'
+        WHERE status IN ('QUEUED', 'RETRY_SCHEDULED')
           AND scheduled_at <= now()
           AND attempts < max_attempts
         ORDER BY priority, scheduled_at
@@ -64,12 +65,22 @@ class JobPage:
     next_cursor: tuple[datetime, uuid.UUID] | None
 
 
+def _default_outcome(status: JobStatus) -> AttemptOutcome:
+    if status == JobStatus.SUCCEEDED:
+        return AttemptOutcome.SUCCEEDED
+    if status == JobStatus.CANCELLED:
+        return AttemptOutcome.CANCELLED
+    return AttemptOutcome.FAILED
+
+
 class JobRepository:
     """All SQL for jobs. Never commits and never enforces business rules:
     the service layer owns transactions and the state machine."""
 
     def __init__(self, session: Session) -> None:
         self.session = session
+
+    # ---------- API-side ----------
 
     def create_or_get(self, new: NewJob) -> tuple[Job, bool]:
         """Insert a job, or return the existing one for the same (tenant, idempotency key).
@@ -109,8 +120,10 @@ class JobRepository:
         return existing, False
 
     def get(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> Job | None:
+        # populate_existing: always reflect the database, never a stale identity-map copy.
         return self.session.execute(
-            select(Job).where(Job.id == job_id, Job.tenant_id == tenant_id)
+            select(Job).where(Job.id == job_id, Job.tenant_id == tenant_id),
+            execution_options={"populate_existing": True},
         ).scalar_one_or_none()
 
     def list_jobs(
@@ -176,16 +189,53 @@ class JobRepository:
             execution_options={"populate_existing": True, "synchronize_session": False},
         ).scalar_one_or_none()
 
+    def request_cancel(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> Job | None:
+        """Ask a RUNNING job to stop. The worker notices via its heartbeat; the task
+        must cooperate. Returns None if the job is not RUNNING (any more)."""
+        stmt = (
+            update(Job)
+            .where(
+                Job.id == job_id,
+                Job.tenant_id == tenant_id,
+                Job.status == JobStatus.RUNNING.value,
+            )
+            .values(cancel_requested=True, updated_at=func.now())
+            .returning(Job)
+        )
+        return self.session.execute(
+            stmt,
+            execution_options={"populate_existing": True, "synchronize_session": False},
+        ).scalar_one_or_none()
+
+    def list_attempts(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> list[JobAttempt]:
+        stmt = (
+            select(JobAttempt)
+            .join(Job, Job.id == JobAttempt.job_id)
+            .where(JobAttempt.job_id == job_id, Job.tenant_id == tenant_id)
+            .order_by(JobAttempt.started_at, JobAttempt.attempt_number, JobAttempt.id)
+        )
+        return list(
+            self.session.execute(stmt, execution_options={"populate_existing": True}).scalars()
+        )
+
+    # ---------- worker-side ----------
+
     def claim_next(self, worker_id: str) -> Job | None:
-        """Atomically claim the most urgent due job, or return None.
+        """Atomically claim the most urgent due job and open an attempt record.
 
         SKIP LOCKED makes concurrent workers pass over rows another worker has locked
         instead of waiting, so no job is claimed twice and nobody blocks.
         """
         stmt = select(Job).from_statement(CLAIM_SQL.bindparams(worker_id=worker_id))
-        return self.session.execute(
+        job = self.session.execute(
             stmt, execution_options={"populate_existing": True}
         ).scalar_one_or_none()
+        if job is not None:
+            self.session.add(
+                JobAttempt(job_id=job.id, attempt_number=job.attempts, worker_id=worker_id)
+            )
+            self.session.flush()
+        return job
 
     def finish_attempt(
         self,
@@ -196,9 +246,29 @@ class JobRepository:
         new_status: JobStatus,
         result: dict[str, Any] | None = None,
         error_message: str | None = None,
+        retry_delay: float | None = None,
+        outcome: AttemptOutcome | None = None,
+        duration_ms: int | None = None,
     ) -> Job | None:
-        """Fenced compare-and-set: only the slot that holds the job, on the attempt it
-        claimed, may finish it. Returns None if the job moved on (lost lock)."""
+        """Fenced compare-and-set: only the holder of (status=RUNNING, locked_by, attempt)
+        may finish the job. Returns None if the job moved on (lost lock).
+
+        RETRY_SCHEDULED reschedules the job `retry_delay` seconds from now; every other
+        status is final for this attempt and stamps completed_at. The open attempt
+        record is closed in the same transaction.
+        """
+        values: dict[str, Any] = {
+            "status": new_status.value,
+            # null() stores SQL NULL; a bare None would be stored as JSON 'null'.
+            "result": result if result is not None else null(),
+            "error_message": error_message,
+            "updated_at": func.now(),
+        }
+        if new_status == JobStatus.RETRY_SCHEDULED:
+            values["scheduled_at"] = func.now() + timedelta(seconds=retry_delay or 0.0)
+        else:
+            values["completed_at"] = func.now()
+
         stmt = (
             update(Job)
             .where(
@@ -207,17 +277,67 @@ class JobRepository:
                 Job.locked_by == worker_id,
                 Job.attempts == attempt,
             )
-            .values(
-                status=new_status.value,
-                # null() stores SQL NULL; a bare None would be stored as JSON 'null'.
-                result=result if result is not None else null(),
-                error_message=error_message,
-                completed_at=func.now(),
-                updated_at=func.now(),
-            )
+            .values(**values)
             .returning(Job)
         )
-        return self.session.execute(
+        job = self.session.execute(
             stmt,
             execution_options={"populate_existing": True, "synchronize_session": False},
         ).scalar_one_or_none()
+        if job is None:
+            return None
+
+        self.session.execute(
+            update(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.worker_id == worker_id,
+                JobAttempt.attempt_number == attempt,
+                JobAttempt.finished_at.is_(None),
+            )
+            .values(
+                finished_at=func.now(),
+                outcome=(outcome or _default_outcome(new_status)).value,
+                duration_ms=duration_ms,
+                error_message=error_message,
+            ),
+            execution_options={"synchronize_session": False},
+        )
+        return job
+
+    def heartbeat(self, job_id: uuid.UUID, *, worker_id: str, attempt: int) -> bool | None:
+        """Prove a running job is alive. Returns cancel_requested, or None if this
+        worker no longer holds the job."""
+        stmt = (
+            update(Job)
+            .where(
+                Job.id == job_id,
+                Job.status == JobStatus.RUNNING.value,
+                Job.locked_by == worker_id,
+                Job.attempts == attempt,
+            )
+            .values(heartbeat_at=func.now())
+            .returning(Job.cancel_requested)
+        )
+        row = self.session.execute(stmt, execution_options={"synchronize_session": False}).one_or_none()
+        return None if row is None else bool(row[0])
+
+    def find_stale_running(self, stale_after_seconds: float, limit: int) -> list[Job]:
+        """Lock RUNNING jobs whose heartbeat is older than the threshold.
+
+        SKIP LOCKED: several recovery processes can run at once without blocking each
+        other or recovering the same job twice.
+        """
+        stmt = (
+            select(Job)
+            .where(
+                Job.status == JobStatus.RUNNING.value,
+                Job.heartbeat_at < func.now() - timedelta(seconds=stale_after_seconds),
+            )
+            .order_by(Job.heartbeat_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(
+            self.session.execute(stmt, execution_options={"populate_existing": True}).scalars()
+        )
