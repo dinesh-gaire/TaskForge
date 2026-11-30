@@ -86,7 +86,7 @@ def clean_jobs(migrated_database):
 
     def truncate() -> None:
         with engine.begin() as connection:
-            connection.execute(text("TRUNCATE TABLE jobs"))
+            connection.execute(text("TRUNCATE TABLE job_attempts, jobs"))
 
     truncate()
     yield
