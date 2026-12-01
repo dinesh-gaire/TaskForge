@@ -1,26 +1,45 @@
 import json
 import logging
+import threading
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Job, JobStatus
 from app.repositories.job_repository import JobRepository
+from app.services.retry import RetryPolicy, decide_after_failure
 from app.services.state_machine import assert_transition
-from app.worker.registry import TaskContext, TaskRegistry
+from app.worker.heartbeat import RunHandle, RunTracker, SessionFactory
+from app.worker.registry import PermanentFailure, TaskCancelled, TaskContext, TaskRegistry
 
 logger = logging.getLogger("taskforge.worker")
 
 MAX_ERROR_LENGTH = 2000
 FINISH_RETRIES = 3
 
-SessionFactory = Callable[[], AbstractContextManager[Session]]
+SUCCESS = "success"
+RETRYABLE = "retryable"
+PERMANENT = "permanent"
+CANCELLED = "cancelled"
+
+EVENT_BY_STATUS = {
+    JobStatus.SUCCEEDED: "job_succeeded",
+    JobStatus.FAILED: "job_failed",
+    JobStatus.RETRY_SCHEDULED: "job_retry_scheduled",
+    JobStatus.DEAD_LETTER: "job_dead_lettered",
+    JobStatus.CANCELLED: "job_cancelled",
+}
+
+
+@dataclass(frozen=True)
+class Outcome:
+    kind: str
+    result: dict[str, Any] | None = None
+    error: str | None = None
 
 
 class TaskResultError(Exception):
@@ -49,11 +68,12 @@ def _format_error(exc: Exception) -> str:
 
 
 def _execute(
-    registry: TaskRegistry, job: Job, worker_id: str
-) -> tuple[JobStatus, dict[str, Any] | None, str | None]:
+    registry: TaskRegistry, job: Job, worker_id: str, cancel_event: threading.Event
+) -> Outcome:
     func = registry.get(job.task_name)
     if func is None:
-        return JobStatus.FAILED, None, f"unknown task '{job.task_name}'"
+        # Retryable: during a rolling deploy an older worker may not know a new task yet.
+        return Outcome(RETRYABLE, error=f"unknown task '{job.task_name}'")
 
     ctx = TaskContext(
         job_id=job.id,
@@ -62,17 +82,36 @@ def _execute(
         max_attempts=job.max_attempts,
         timeout_seconds=job.timeout_seconds,
         worker_id=worker_id,
+        cancel_event=cancel_event,
     )
+    log_extra = {"worker_id": worker_id, "job_id": str(job.id), "task_name": job.task_name}
     try:
         result = _validate_result(func(ctx, job.payload))
+    except TaskCancelled:
+        return Outcome(CANCELLED)
+    except TaskResultError as exc:
+        logger.warning("task_result_rejected", extra=log_extra)
+        return Outcome(PERMANENT, error=_format_error(exc))
+    except PermanentFailure as exc:
+        logger.warning("task_permanent_failure", extra=log_extra)
+        return Outcome(PERMANENT, error=_format_error(exc))
     except Exception as exc:  # a task may fail in any way; that must never kill the worker
-        logger.error(
-            "task_exception",
-            exc_info=exc,
-            extra={"worker_id": worker_id, "job_id": str(job.id), "task_name": job.task_name},
-        )
-        return JobStatus.FAILED, None, _format_error(exc)
-    return JobStatus.SUCCEEDED, result, None
+        logger.error("task_exception", exc_info=exc, extra=log_extra)
+        return Outcome(RETRYABLE, error=_format_error(exc))
+    return Outcome(SUCCESS, result=result)
+
+
+def _conclude(outcome: Outcome, job: Job, policy: RetryPolicy) -> tuple[JobStatus, float | None]:
+    if outcome.kind == SUCCESS:
+        return JobStatus.SUCCEEDED, None
+    if outcome.kind == CANCELLED:
+        return JobStatus.CANCELLED, None
+    if outcome.kind == PERMANENT:
+        return JobStatus.FAILED, None
+    decision = decide_after_failure(
+        attempt=job.attempts, max_attempts=job.max_attempts, permanent=False, policy=policy
+    )
+    return decision.status, decision.retry_delay
 
 
 def _finish(
@@ -80,8 +119,9 @@ def _finish(
     job: Job,
     worker_id: str,
     status: JobStatus,
-    result: dict[str, Any] | None,
-    error: str | None,
+    outcome: Outcome,
+    retry_delay: float | None,
+    duration_ms: int,
 ) -> Job | None:
     """Record the outcome. A brief database blip must not lose a result that took
     minutes to compute, so retry a few times before giving up."""
@@ -94,8 +134,10 @@ def _finish(
                     worker_id=worker_id,
                     attempt=job.attempts,
                     new_status=status,
-                    result=result,
-                    error_message=error,
+                    result=outcome.result,
+                    error_message=outcome.error,
+                    retry_delay=retry_delay,
+                    duration_ms=duration_ms,
                 )
                 session.commit()
                 return finished
@@ -112,14 +154,24 @@ def run_one(
     registry: TaskRegistry,
     worker_id: str,
     session_factory: SessionFactory = SessionLocal,
+    *,
+    policy: RetryPolicy | None = None,
+    tracker: RunTracker | None = None,
 ) -> bool:
     """Claim, execute and finish at most one job. Returns True if a job was processed."""
+    policy = policy or RetryPolicy.from_settings()
+
     with session_factory() as session:
         job = JobRepository(session).claim_next(worker_id)
         session.commit()  # ends the transaction either way: no idle-in-transaction connections
     if job is None:
         return False
 
+    handle = (
+        tracker.begin(job.id, worker_id, job.attempts)
+        if tracker
+        else RunHandle(job.id, worker_id, job.attempts)
+    )
     extra = {
         "worker_id": worker_id,
         "job_id": str(job.id),
@@ -130,16 +182,24 @@ def run_one(
     logger.info("job_claimed", extra=extra)
 
     started = time.perf_counter()
-    status, result, error = _execute(registry, job, worker_id)
-    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    try:
+        outcome = _execute(registry, job, worker_id, handle.cancel_event)
+    finally:
+        if tracker:
+            tracker.end(handle)
+    duration_ms = int(round((time.perf_counter() - started) * 1000))
 
+    status, retry_delay = _conclude(outcome, job, policy)
     assert_transition(JobStatus.RUNNING, status)
-    finished = _finish(session_factory, job, worker_id, status, result, error)
+
+    finished = _finish(session_factory, job, worker_id, status, outcome, retry_delay, duration_ms)
     if finished is None:
         # The job was changed under us (lost lock). Never overwrite whoever owns it now.
         logger.warning("job_finish_rejected", extra={**extra, "duration_ms": duration_ms})
         return True
 
-    event = "job_succeeded" if status == JobStatus.SUCCEEDED else "job_failed"
-    logger.info(event, extra={**extra, "duration_ms": duration_ms})
+    result_extra = {**extra, "duration_ms": duration_ms}
+    if retry_delay is not None:
+        result_extra["retry_delay_seconds"] = round(retry_delay, 3)
+    logger.info(EVENT_BY_STATUS[status], extra=result_extra)
     return True

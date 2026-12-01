@@ -5,14 +5,18 @@ import pytest
 from sqlalchemy import text
 
 from app.models import JobStatus
+from app.services.retry import RetryPolicy
 from app.worker.executor import run_one
-from app.worker.registry import TaskRegistry
-from tests.helpers import add_job
+from app.worker.heartbeat import RunTracker
+from app.worker.registry import PermanentFailure, TaskCancelled, TaskRegistry
+from tests.helpers import add_job, attempts_for
+
+FAST = RetryPolicy(base_delay=0.1, factor=2.0, max_delay=1.0, jitter_ratio=0.0)
 
 
-def factory_for(session):
-    """Let run_one use the test's rolled-back session without closing it."""
-    return lambda: nullcontext(session)
+def process(session, registry, worker_id="w1", tracker=None) -> bool:
+    """Run one job using the test's rolled-back session (never closed by run_one)."""
+    return run_one(registry, worker_id, lambda: nullcontext(session), policy=FAST, tracker=tracker)
 
 
 @pytest.fixture
@@ -31,6 +35,14 @@ def reg():
     def huge_error(ctx, payload):
         raise RuntimeError("x" * 5000)
 
+    @registry.register("permanent")
+    def permanent(ctx, payload):
+        raise PermanentFailure("bad input, never retry")
+
+    @registry.register("cancelled")
+    def cancelled(ctx, payload):
+        raise TaskCancelled("stopped")
+
     @registry.register("returns_none")
     def returns_none(ctx, payload):
         return None
@@ -47,12 +59,12 @@ def reg():
 
 
 def test_returns_false_when_there_is_no_job(db_session, reg):
-    assert run_one(reg, "w1", factory_for(db_session)) is False
+    assert process(db_session, reg) is False
 
 
 def test_a_successful_task_is_recorded(db_session, reg):
     job = add_job(db_session, task_name="ok", payload={"a": 1})
-    assert run_one(reg, "w1", factory_for(db_session)) is True
+    assert process(db_session, reg) is True
     db_session.refresh(job)
     assert job.status == JobStatus.SUCCEEDED
     assert job.result == {"seen": {"a": 1}, "attempt": 1}
@@ -61,27 +73,67 @@ def test_a_successful_task_is_recorded(db_session, reg):
     assert job.completed_at is not None
     assert job.error_message is None
 
+    [attempt] = attempts_for(db_session, job.id)
+    assert attempt.outcome == "SUCCEEDED"
+    assert attempt.duration_ms is not None
 
-def test_a_failing_task_marks_the_job_failed_without_a_traceback(db_session, reg):
-    job = add_job(db_session, task_name="boom")
-    assert run_one(reg, "w1", factory_for(db_session)) is True
+
+def test_a_failing_task_is_scheduled_for_a_retry(db_session, reg):
+    job = add_job(db_session, task_name="boom", max_attempts=3)
+    process(db_session, reg)
     db_session.refresh(job)
-    assert job.status == JobStatus.FAILED
+    assert job.status == JobStatus.RETRY_SCHEDULED
     assert job.error_message == "RuntimeError: simulated failure"
-    assert job.result is None
+    assert job.completed_at is None
+    assert job.scheduled_at > job.created_at  # pushed into the future by the backoff
+
+    [attempt] = attempts_for(db_session, job.id)
+    assert attempt.outcome == "FAILED"
+    assert attempt.error_message == "RuntimeError: simulated failure"
 
 
-def test_an_unknown_task_fails_the_job(db_session, reg):
-    job = add_job(db_session, task_name="does_not_exist")
-    run_one(reg, "w1", factory_for(db_session))
+def test_the_last_failed_attempt_dead_letters_the_job(db_session, reg):
+    job = add_job(db_session, task_name="boom", max_attempts=1)
+    process(db_session, reg)
+    db_session.refresh(job)
+    assert job.status == JobStatus.DEAD_LETTER
+    assert job.attempts == 1
+    assert job.completed_at is not None
+
+
+def test_a_permanent_failure_is_never_retried(db_session, reg):
+    job = add_job(db_session, task_name="permanent", max_attempts=5)
+    process(db_session, reg)
     db_session.refresh(job)
     assert job.status == JobStatus.FAILED
+    assert job.error_message == "PermanentFailure: bad input, never retry"
+    assert job.attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("max_attempts", "expected"),
+    [(3, JobStatus.RETRY_SCHEDULED), (1, JobStatus.DEAD_LETTER)],
+)
+def test_an_unknown_task_is_retried_then_dead_lettered(db_session, reg, max_attempts, expected):
+    job = add_job(db_session, task_name="does_not_exist", max_attempts=max_attempts)
+    process(db_session, reg)
+    db_session.refresh(job)
+    assert job.status == expected
     assert job.error_message == "unknown task 'does_not_exist'"
+
+
+def test_a_task_that_stops_on_cancellation_ends_cancelled(db_session, reg):
+    job = add_job(db_session, task_name="cancelled")
+    process(db_session, reg)
+    db_session.refresh(job)
+    assert job.status == JobStatus.CANCELLED
+    assert job.completed_at is not None
+    assert attempts_for(db_session, job.id)[0].outcome == "CANCELLED"
 
 
 def test_error_messages_are_truncated(db_session, reg):
     job = add_job(db_session, task_name="huge_error")
-    run_one(reg, "w1", factory_for(db_session))
+    process(db_session, reg)
     db_session.refresh(job)
     assert job.error_message.startswith("RuntimeError: xxx")
     assert len(job.error_message) <= 2000
@@ -89,16 +141,16 @@ def test_error_messages_are_truncated(db_session, reg):
 
 def test_none_result_is_allowed(db_session, reg):
     job = add_job(db_session, task_name="returns_none")
-    run_one(reg, "w1", factory_for(db_session))
+    process(db_session, reg)
     db_session.refresh(job)
     assert job.status == JobStatus.SUCCEEDED
     assert job.result is None
 
 
 @pytest.mark.parametrize("task_name", ["returns_object", "returns_list"])
-def test_unstorable_results_fail_the_job(db_session, reg, task_name):
-    job = add_job(db_session, task_name=task_name)
-    run_one(reg, "w1", factory_for(db_session))
+def test_unstorable_results_fail_the_job_permanently(db_session, reg, task_name):
+    job = add_job(db_session, task_name=task_name, max_attempts=5)
+    process(db_session, reg)
     db_session.refresh(job)
     assert job.status == JobStatus.FAILED
     assert "result" in job.error_message
@@ -107,7 +159,7 @@ def test_unstorable_results_fail_the_job(db_session, reg, task_name):
 def test_only_one_job_is_processed_per_call(db_session, reg):
     first = add_job(db_session, task_name="ok")
     second = add_job(db_session, task_name="ok")
-    run_one(reg, "w1", factory_for(db_session))
+    process(db_session, reg)
     db_session.refresh(first)
     db_session.refresh(second)
     assert sorted([first.status, second.status]) == ["QUEUED", "SUCCEEDED"]
@@ -127,9 +179,29 @@ def test_a_lost_lock_is_never_overwritten(db_session, caplog):
         return {"done": True}
 
     job = add_job(db_session, task_name="steal")
-    assert run_one(registry, "w1", factory_for(db_session)) is True
+    assert process(db_session, registry) is True
 
     db_session.refresh(job)
     assert job.status == JobStatus.RUNNING
     assert job.locked_by == "someone-else"
     assert "job_finish_rejected" in [r.getMessage() for r in caplog.records]
+    assert attempts_for(db_session, job.id)[0].finished_at is None
+
+
+def test_the_task_sees_cancellation_through_the_tracker(db_session):
+    tracker = RunTracker()
+    registry = TaskRegistry()
+
+    @registry.register("polite")
+    def polite(ctx, payload):
+        # What the heartbeat does when it sees cancel_requested on the job:
+        for handle in tracker.snapshot():
+            handle.cancel_event.set()
+        ctx.raise_if_cancelled()
+        return {"unreachable": True}
+
+    job = add_job(db_session, task_name="polite")
+    process(db_session, registry, tracker=tracker)
+    db_session.refresh(job)
+    assert job.status == JobStatus.CANCELLED
+    assert tracker.snapshot() == []  # the job is deregistered once it ends
