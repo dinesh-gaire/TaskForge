@@ -7,14 +7,17 @@ import threading
 import time
 
 from app.db import SessionLocal
+from app.services.retry import RetryPolicy
 from app.worker.executor import SessionFactory, run_one
+from app.worker.heartbeat import HeartbeatLoop, RunTracker
 from app.worker.registry import TaskRegistry
 
 logger = logging.getLogger("taskforge.worker")
 
 
 class Worker:
-    """N slots (threads) that each loop: claim -> execute -> finish."""
+    """N slots (threads) that each loop: claim -> execute -> finish,
+    plus one heartbeat thread that keeps running jobs alive."""
 
     def __init__(
         self,
@@ -23,6 +26,8 @@ class Worker:
         concurrency: int = 4,
         poll_interval: float = 1.0,
         shutdown_grace: float = 30.0,
+        heartbeat_interval: float = 5.0,
+        retry_policy: RetryPolicy | None = None,
         worker_id: str | None = None,
         session_factory: SessionFactory = SessionLocal,
     ) -> None:
@@ -32,8 +37,11 @@ class Worker:
         self.concurrency = concurrency
         self.poll_interval = poll_interval
         self.shutdown_grace = shutdown_grace
+        self.retry_policy = retry_policy or RetryPolicy.from_settings()
         self.worker_id = worker_id or f"{socket.gethostname()}-{os.getpid()}"
         self.session_factory = session_factory
+        self.tracker = RunTracker()
+        self._heartbeat = HeartbeatLoop(self.tracker, heartbeat_interval, session_factory)
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._signal_name: str | None = None
@@ -41,6 +49,7 @@ class Worker:
     def start(self) -> None:
         if self._threads:
             raise RuntimeError("worker already started")
+        self._heartbeat.start()
         for index in range(self.concurrency):
             thread = threading.Thread(
                 target=self._slot_loop,
@@ -60,7 +69,8 @@ class Worker:
         )
 
     def stop(self) -> None:
-        """Stop claiming new jobs. Jobs already running are allowed to finish."""
+        """Stop claiming new jobs. Jobs already running are allowed to finish
+        (and keep heartbeating until they do)."""
         self._stop.set()
 
     def join(self, timeout: float | None = None) -> bool:
@@ -69,7 +79,12 @@ class Worker:
         for thread in self._threads:
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             thread.join(remaining)
-        return not any(thread.is_alive() for thread in self._threads)
+        all_done = not any(thread.is_alive() for thread in self._threads)
+        if all_done:
+            self._heartbeat.stop()
+            if self._heartbeat.is_alive():
+                self._heartbeat.join(2.0)
+        return all_done
 
     def run_forever(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -101,7 +116,13 @@ class Worker:
         consecutive_errors = 0
         while not self._stop.is_set():
             try:
-                processed = run_one(self.registry, slot_id, self.session_factory)
+                processed = run_one(
+                    self.registry,
+                    slot_id,
+                    self.session_factory,
+                    policy=self.retry_policy,
+                    tracker=self.tracker,
+                )
                 consecutive_errors = 0
             except Exception:
                 consecutive_errors += 1
