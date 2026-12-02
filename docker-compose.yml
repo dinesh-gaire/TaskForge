@@ -59,5 +59,17 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  scheduler:
+    <<: *app
+    profiles: ["app"]
+    command: ["python", "-m", "app.scheduler"]
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:
