@@ -6,7 +6,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import get_settings
-from app.models.enums import JobStatus
+from app.models.enums import AttemptOutcome, JobStatus
 
 TASK_NAME_PATTERN = r"^[a-z][a-z0-9_.-]{0,99}$"
 IDEMPOTENCY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,255}$"
@@ -77,3 +77,19 @@ class JobRead(BaseModel):
 class JobListResponse(BaseModel):
     items: list[JobRead]
     next_cursor: str | None
+
+class JobAttemptRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    attempt_number: int
+    worker_id: str
+    started_at: datetime
+    finished_at: datetime | None
+    outcome: AttemptOutcome | None
+    duration_ms: int | None
+    error_message: str | None
+
+
+class JobAttemptListResponse(BaseModel):
+    items: list[JobAttemptRead]

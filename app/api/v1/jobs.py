@@ -8,7 +8,13 @@ from app.api.deps import Service, TenantId
 from app.models import Job, JobStatus
 from app.repositories.job_repository import JobFilters
 from app.schemas.errors import ErrorResponse
-from app.schemas.job import JobCreate, JobListResponse, JobRead
+from app.schemas.job import (
+    JobAttemptListResponse,
+    JobAttemptRead,
+    JobCreate,
+    JobListResponse,
+    JobRead,
+)
 from app.services.errors import InvalidInputError
 from app.services.job_service import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 
@@ -97,11 +103,48 @@ def get_job(job_id: uuid.UUID, tenant_id: TenantId, service: Service) -> Job:
 @router.post(
     "/{job_id}/cancel",
     response_model=JobRead,
-    summary="Cancel a job that has not started",
+    summary="Cancel a job",
+    description=(
+        "QUEUED and RETRY_SCHEDULED jobs are cancelled immediately (200). A RUNNING job is "
+        "only asked to stop (202, status stays RUNNING with cancel_requested=true): the task "
+        "must cooperate, and a task that finishes anyway ends SUCCEEDED."
+    ),
     responses={
+        202: {"model": JobRead, "description": "Cancellation requested for a running job"},
         404: {"model": ErrorResponse, "description": "Job not found"},
-        409: {"model": ErrorResponse, "description": "Job already started or finished"},
+        409: {"model": ErrorResponse, "description": "Job already finished"},
     },
 )
-def cancel_job(job_id: uuid.UUID, tenant_id: TenantId, service: Service) -> Job:
-    return service.cancel_job(tenant_id, job_id)
+def cancel_job(
+    job_id: uuid.UUID, response: Response, tenant_id: TenantId, service: Service
+) -> Job:
+    job = service.cancel_job(tenant_id, job_id)
+    if job.status == JobStatus.RUNNING:
+        response.status_code = 202
+    return job
+
+
+@router.post(
+    "/{job_id}/reprocess",
+    response_model=JobRead,
+    summary="Re-queue a dead-lettered job with a fresh set of attempts",
+    responses={
+        404: {"model": ErrorResponse, "description": "Job not found"},
+        409: {"model": ErrorResponse, "description": "Job is not dead-lettered"},
+    },
+)
+def reprocess_job(job_id: uuid.UUID, tenant_id: TenantId, service: Service) -> Job:
+    return service.reprocess_job(tenant_id, job_id)
+
+
+@router.get(
+    "/{job_id}/attempts",
+    response_model=JobAttemptListResponse,
+    summary="Execution history of a job",
+    responses={404: {"model": ErrorResponse, "description": "Job not found"}},
+)
+def list_attempts(
+    job_id: uuid.UUID, tenant_id: TenantId, service: Service
+) -> JobAttemptListResponse:
+    attempts = service.list_attempts(tenant_id, job_id)
+    return JobAttemptListResponse(items=[JobAttemptRead.model_validate(a) for a in attempts])
