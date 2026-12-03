@@ -2,10 +2,10 @@ import logging
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import func
+from sqlalchemy import func, null
 from sqlalchemy.orm import Session
 
-from app.models import Job, JobStatus
+from app.models import Job, JobAttempt, JobStatus
 from app.pagination import InvalidCursorError, decode_cursor, encode_cursor
 from app.repositories.job_repository import JobFilters, JobRepository, NewJob
 from app.schemas.job import JobCreate
@@ -16,7 +16,7 @@ from app.services.errors import (
     JobStateConflictError,
 )
 from app.services.hashing import compute_request_hash
-from app.services.state_machine import sources_for
+from app.services.state_machine import assert_transition, immediately_cancellable
 
 logger = logging.getLogger("taskforge.jobs")
 
@@ -94,27 +94,76 @@ class JobService:
         next_cursor = encode_cursor(*page.next_cursor) if page.next_cursor else None
         return JobListResult(items=page.items, next_cursor=next_cursor)
 
+    def list_attempts(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> list[JobAttempt]:
+        self.get_job(tenant_id, job_id)  # 404 for unknown or foreign jobs
+        return self.jobs.list_attempts(tenant_id, job_id)
+
     def cancel_job(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> Job:
-        """Cancel a job that has not started. Cancelling an already-cancelled job succeeds."""
-        # One atomic UPDATE ... WHERE status IN (...). No read-then-write race window.
-        cancelled = self.jobs.update_status_if(
+        """Cancel a job.
+
+        - QUEUED / RETRY_SCHEDULED: cancelled immediately.
+        - RUNNING: cancellation is only *requested*. The returned job is still RUNNING
+          with cancel_requested=True; its task must cooperate. We never claim to have
+          undone work that already started.
+        - CANCELLED: returned as is (cancelling is idempotent).
+        - anything else: conflict.
+        """
+        context = {"job_id": str(job_id), "tenant_id": str(tenant_id)}
+        current = None
+        # A job can change state between our attempts (e.g. RUNNING -> RETRY_SCHEDULED),
+        # so retry a few times before giving up.
+        for _ in range(3):
+            cancelled = self.jobs.update_status_if(
+                tenant_id,
+                job_id,
+                expected=immediately_cancellable(),
+                new=JobStatus.CANCELLED,
+                completed_at=func.now(),
+            )
+            if cancelled is not None:
+                self.session.commit()
+                logger.info("job_cancelled", extra=context)
+                return cancelled
+
+            requested = self.jobs.request_cancel(tenant_id, job_id)
+            if requested is not None:
+                self.session.commit()
+                logger.info("job_cancel_requested", extra=context)
+                return requested
+
+            current = self.jobs.get(tenant_id, job_id)
+            if current is None:
+                raise JobNotFoundError(job_id)
+            if current.status == JobStatus.CANCELLED:
+                return current
+            if current.status not in immediately_cancellable() | {JobStatus.RUNNING}:
+                break
+        raise JobStateConflictError(job_id, current.status, JobStatus.CANCELLED)
+
+    def reprocess_job(self, tenant_id: uuid.UUID, job_id: uuid.UUID) -> Job:
+        """Give a dead-lettered job a fresh set of attempts. The attempt history is kept."""
+        assert_transition(JobStatus.DEAD_LETTER, JobStatus.QUEUED)
+        job = self.jobs.update_status_if(
             tenant_id,
             job_id,
-            expected=sources_for(JobStatus.CANCELLED),
-            new=JobStatus.CANCELLED,
-            completed_at=func.now(),
+            expected=JobStatus.DEAD_LETTER,
+            new=JobStatus.QUEUED,
+            attempts=0,
+            scheduled_at=func.now(),
+            started_at=None,
+            completed_at=None,
+            locked_by=None,
+            heartbeat_at=None,
+            cancel_requested=False,
+            error_message=None,
+            result=null(),
         )
-        if cancelled is not None:
+        if job is not None:
             self.session.commit()
-            logger.info(
-                "job_cancelled", extra={"job_id": str(job_id), "tenant_id": str(tenant_id)}
-            )
-            return cancelled
+            logger.info("job_reprocessed", extra={"job_id": str(job_id), "tenant_id": str(tenant_id)})
+            return job
 
-        # The update matched nothing: find out why, to answer 404 vs 200 vs 409.
         current = self.jobs.get(tenant_id, job_id)
         if current is None:
             raise JobNotFoundError(job_id)
-        if current.status == JobStatus.CANCELLED:
-            return current
-        raise JobStateConflictError(job_id, current.status, JobStatus.CANCELLED)
+        raise JobStateConflictError(job_id, current.status, JobStatus.QUEUED)
