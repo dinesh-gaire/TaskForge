@@ -7,7 +7,6 @@ from app.db import SessionLocal
 from app.models import Job, JobStatus
 from app.repositories.job_repository import JobRepository
 from app.schemas.job import JobCreate
-from app.services.errors import JobStateConflictError
 from app.services.job_service import JobService
 from tests.helpers import TENANT_A
 
@@ -81,14 +80,10 @@ def test_concurrent_cancels_all_succeed_and_leave_one_cancelled_job(clean_jobs):
         assert session.get(Job, job_id).status == "CANCELLED"
 
 
-def _cancel(job_id, barrier) -> bool:
+def _cancel(job_id, barrier) -> str:
     barrier.wait(timeout=10)
     with SessionLocal() as session:
-        try:
-            JobService(session).cancel_job(TENANT_A, job_id)
-            return True
-        except JobStateConflictError:
-            return False
+        return JobService(session).cancel_job(TENANT_A, job_id).status
 
 
 def _claim(job_id, barrier) -> bool:
@@ -114,10 +109,20 @@ def test_cancel_racing_a_worker_claim_has_exactly_one_winner(clean_jobs):
         with ThreadPoolExecutor(max_workers=2) as pool:
             cancel_future = pool.submit(_cancel, job_id, barrier)
             claim_future = pool.submit(_claim, job_id, barrier)
-            cancel_won = cancel_future.result()
+            cancel_status = cancel_future.result()
             claim_won = claim_future.result()
 
-        assert cancel_won != claim_won, "exactly one of cancel/claim must win"
         with SessionLocal() as session:
-            final = session.get(Job, job_id).status
-        assert final == (JobStatus.CANCELLED if cancel_won else JobStatus.RUNNING)
+            final = session.get(Job, job_id)
+
+        if cancel_status == "CANCELLED":
+            # Cancel won: the job never ran.
+            assert not claim_won
+            assert final.status == "CANCELLED"
+            assert final.cancel_requested is False
+        else:
+            # The worker won: the job runs, and cancellation is only *requested*.
+            assert claim_won
+            assert cancel_status == "RUNNING"
+            assert final.status == "RUNNING"
+            assert final.cancel_requested is True
