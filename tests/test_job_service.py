@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.models import Job, JobStatus
-from app.repositories.job_repository import JobFilters
+from app.repositories.job_repository import JobFilters, JobRepository
 from app.schemas.job import JobCreate
 from app.services.errors import (
     IdempotencyConflictError,
@@ -143,14 +143,74 @@ def test_cancelling_twice_is_idempotent(db_session):
     assert second.completed_at == completed_at
 
 
-@pytest.mark.parametrize("status", ["RUNNING", "SUCCEEDED", "FAILED"])
-def test_cannot_cancel_a_job_that_already_started_or_finished(db_session, status):
+@pytest.mark.parametrize("status", ["SUCCEEDED", "FAILED", "DEAD_LETTER"])
+def test_cannot_cancel_a_finished_job(db_session, status):
     job = add_job(db_session, status=status)
     with pytest.raises(JobStateConflictError) as exc:
         JobService(db_session).cancel_job(TENANT_A, job.id)
     assert exc.value.current_status == status
     db_session.refresh(job)
     assert job.status == status
+
+
+def test_a_retry_scheduled_job_is_cancelled_immediately(db_session):
+    job = add_job(db_session, status="RETRY_SCHEDULED", attempts=1)
+    cancelled = JobService(db_session).cancel_job(TENANT_A, job.id)
+    assert cancelled.status == JobStatus.CANCELLED
+
+
+def test_cancelling_a_running_job_only_requests_cancellation(db_session):
+    job = add_job(db_session, status="RUNNING", attempts=1, locked_by="w/0")
+    result = JobService(db_session).cancel_job(TENANT_A, job.id)
+    assert result.status == JobStatus.RUNNING
+    assert result.cancel_requested is True
+    assert result.completed_at is None
+
+
+def test_reprocess_requeues_a_dead_letter_job_with_fresh_attempts(db_session):
+    job = add_job(
+        db_session,
+        status="DEAD_LETTER",
+        attempts=3,
+        error_message="boom",
+        locked_by="w/0",
+        completed_at=datetime.now(UTC),
+    )
+    result = JobService(db_session).reprocess_job(TENANT_A, job.id)
+    assert result.status == JobStatus.QUEUED
+    assert result.attempts == 0
+    assert result.error_message is None
+    assert result.locked_by is None
+    assert result.completed_at is None
+    assert result.cancel_requested is False
+
+
+@pytest.mark.parametrize(
+    "status", ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "RETRY_SCHEDULED"]
+)
+def test_only_dead_letter_jobs_can_be_reprocessed(db_session, status):
+    job = add_job(db_session, status=status, attempts=1)
+    with pytest.raises(JobStateConflictError):
+        JobService(db_session).reprocess_job(TENANT_A, job.id)
+
+
+def test_reprocess_hides_missing_and_foreign_jobs(db_session):
+    job = add_job(db_session, TENANT_A, status="DEAD_LETTER", attempts=3)
+    svc = JobService(db_session)
+    with pytest.raises(JobNotFoundError):
+        svc.reprocess_job(TENANT_B, job.id)
+    with pytest.raises(JobNotFoundError):
+        svc.reprocess_job(TENANT_A, uuid.uuid4())
+
+
+def test_list_attempts_returns_the_history_and_hides_foreign_jobs(db_session):
+    job = add_job(db_session)
+    JobRepository(db_session).claim_next("w1/0")
+    svc = JobService(db_session)
+    attempts = svc.list_attempts(TENANT_A, job.id)
+    assert [a.attempt_number for a in attempts] == [1]
+    with pytest.raises(JobNotFoundError):
+        svc.list_attempts(TENANT_B, job.id)
 
 
 def test_cancel_missing_job(db_session):

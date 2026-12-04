@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from app.repositories.job_repository import JobRepository
 from tests.helpers import TENANT_A, TENANT_B, add_job
 
 URL = "/api/v1/jobs"
@@ -194,11 +195,42 @@ def test_cancelling_twice_is_ok(client, db_session):
     assert client.post(f"{URL}/{job.id}/cancel", headers=HEADERS_A).status_code == 200
 
 
-def test_cannot_cancel_a_running_job(client, db_session):
-    job = add_job(db_session, status="RUNNING")
+def test_cancelling_a_running_job_returns_202_and_sets_the_flag(client, db_session):
+    job = add_job(db_session, status="RUNNING", attempts=1, locked_by="w/0")
+    response = client.post(f"{URL}/{job.id}/cancel", headers=HEADERS_A)
+    assert response.status_code == 202
+    assert response.json()["status"] == "RUNNING"
+    assert response.json()["cancel_requested"] is True
+
+
+def test_cannot_cancel_a_dead_lettered_job(client, db_session):
+    job = add_job(db_session, status="DEAD_LETTER", attempts=3)
     response = client.post(f"{URL}/{job.id}/cancel", headers=HEADERS_A)
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "job_state_conflict"
+
+
+def test_reprocess_endpoint(client, db_session):
+    job = add_job(db_session, status="DEAD_LETTER", attempts=3)
+    first = client.post(f"{URL}/{job.id}/reprocess", headers=HEADERS_A)
+    assert first.status_code == 200
+    assert first.json()["status"] == "QUEUED"
+    assert first.json()["attempts"] == 0
+    second = client.post(f"{URL}/{job.id}/reprocess", headers=HEADERS_A)
+    assert second.status_code == 409
+
+
+def test_attempts_endpoint(client, db_session):
+    job = add_job(db_session)
+    JobRepository(db_session).claim_next("w1/0")
+    response = client.get(f"{URL}/{job.id}/attempts", headers=HEADERS_A)
+    assert response.status_code == 200
+    [item] = response.json()["items"]
+    assert item["attempt_number"] == 1
+    assert item["worker_id"] == "w1/0"
+    assert item["outcome"] is None  # still in flight
+
+    assert client.get(f"{URL}/{job.id}/attempts", headers=HEADERS_B).status_code == 404
 
 
 def test_cancel_unknown_or_foreign_job_is_404(client, db_session):
