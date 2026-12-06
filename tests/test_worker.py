@@ -1,12 +1,11 @@
 import threading
 import time
-import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 import app.worker.tasks  # noqa: F401  (registers demo tasks in the global registry)
 from app.db import SessionLocal
@@ -14,38 +13,7 @@ from app.main import app
 from app.models import Job
 from app.worker.registry import TaskRegistry, registry
 from app.worker.runner import Worker
-from tests.helpers import TENANT_A
-
-
-def insert_jobs(n: int, task_name: str = "count", **fields) -> list[uuid.UUID]:
-    with SessionLocal() as session:
-        jobs = [
-            Job(tenant_id=TENANT_A, task_name=task_name, payload={"i": i}, **fields)
-            for i in range(n)
-        ]
-        session.add_all(jobs)
-        session.commit()
-        return [job.id for job in jobs]
-
-
-def count_by_status(status: str) -> int:
-    with SessionLocal() as session:
-        return session.scalar(select(func.count()).select_from(Job).where(Job.status == status))
-
-
-def status_of(job_id) -> str:
-    with SessionLocal() as session:
-        return session.get(Job, job_id).status
-
-
-def wait_until(predicate, timeout: float = 30.0, interval: float = 0.05) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return False
-
+from tests.helpers import TENANT_A, count_by_status, insert_jobs, status_of, wait_until
 
 # ---------- unit ----------
 
@@ -176,9 +144,11 @@ def test_a_job_submitted_through_the_api_is_executed_by_a_worker(clean_jobs):
     client = TestClient(app)
     headers = {"X-Tenant-Id": str(TENANT_A)}
 
-    def submit(task_name, payload=None):
+    def submit(task_name, payload=None, **extra):
         response = client.post(
-            "/api/v1/jobs", json={"task_name": task_name, "payload": payload or {}}, headers=headers
+            "/api/v1/jobs",
+            json={"task_name": task_name, "payload": payload or {}, **extra},
+            headers=headers,
         )
         assert response.status_code == 201
         return response.json()["id"]
@@ -187,15 +157,14 @@ def test_a_job_submitted_through_the_api_is_executed_by_a_worker(clean_jobs):
         return client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
 
     ok_id = submit("echo", {"hello": "world"})
-    fail_id = submit("always_fail")
-    unknown_id = submit("no_such_task")
+    fail_id = submit("always_fail", max_attempts=1)
+    unknown_id = submit("no_such_task", max_attempts=1)
 
     worker = Worker(registry, concurrency=2, poll_interval=0.05, worker_id="e2e")
     worker.start()
     try:
-        assert wait_until(
-            lambda: all(fetch(i)["status"] in ("SUCCEEDED", "FAILED") for i in (ok_id, fail_id, unknown_id))
-        )
+        done = ("SUCCEEDED", "FAILED", "DEAD_LETTER")
+        assert wait_until(lambda: all(fetch(i)["status"] in done for i in (ok_id, fail_id, unknown_id)))
     finally:
         worker.stop()
         assert worker.join(10)
@@ -206,9 +175,9 @@ def test_a_job_submitted_through_the_api_is_executed_by_a_worker(clean_jobs):
     assert ok["attempts"] == 1
 
     failed = fetch(fail_id)
-    assert failed["status"] == "FAILED"
+    assert failed["status"] == "DEAD_LETTER"
     assert failed["error_message"] == "RuntimeError: simulated failure"
 
     unknown = fetch(unknown_id)
-    assert unknown["status"] == "FAILED"
+    assert unknown["status"] == "DEAD_LETTER"
     assert unknown["error_message"] == "unknown task 'no_such_task'"
