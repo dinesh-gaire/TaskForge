@@ -13,4 +13,9 @@
 - [✅] M2 Step 3: the worker process: polling loop, concurrency, SIGTERM handling
 - [✅] M2 Step 4: multi-worker tests: 3 workers, 1,000 jobs, zero duplicates
 - [✅] M2 Step 5: Docker Compose workers and docs
+
+- [✅] M3 Step 0: retries with backoff
+- [✅] M3 Step 1: dead-lettering and reprocessing
+- [✅] M3 Step 2: per-attempt history
+- [✅] M3 Step 3: heartbeats, crash recovery, and cooperative cancellation.
 ...

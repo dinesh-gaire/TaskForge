@@ -81,3 +81,26 @@ Attempts are counted on the job row until retries make per-attempt history neces
 
 ## ADR-027: Idle workers poll with a jittered interval
 Simple and robust. LISTEN/NOTIFY could cut idle latency later; not needed yet.
+
+## ADR-028: FAILED = permanent (no retry); DEAD_LETTER = retries exhausted, reprocessable
+Tasks raise PermanentFailure for input that can never work. Everything else is retryable.
+
+## ADR-029: RETRY_SCHEDULED is a real, visible status; ix_jobs_due covers QUEUED + RETRY_SCHEDULED
+Clients can see "waiting to retry". The claim predicate implies the partial index predicate.
+
+## ADR-030: job_attempts history; a partial unique index allows one open attempt per job
+The database itself enforces "at most one attempt in flight".
+
+## ADR-031: One heartbeat thread per worker process; stale threshold must be >= 3x the interval
+Avoids false recoveries from a single slow heartbeat.
+
+## ADR-032: Recovery runs in a separate scheduler process using FOR UPDATE SKIP LOCKED
+Any number of schedulers can run safely; recovery of a lost worker counts as a failed attempt.
+
+## ADR-033: Cancelling a RUNNING job is a request (202), never a status change
+Work already started cannot be un-done; a task that ignores the request ends SUCCEEDED.
+
+## ADR-034: Unknown task names are retryable
+During a rolling deploy an older worker may not yet know a new task.
+
+## ADR-035: Reprocessing resets attempts to 0 and keeps the attempt history
